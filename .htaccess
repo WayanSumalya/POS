@@ -1,0 +1,16 @@
+# Force HTTPS (needed for sign-in, camera and Bluetooth)
+<IfModule mod_rewrite.c>
+RewriteEngine On
+RewriteCond %{HTTPS} !=on
+RewriteCond %{HTTP:X-Forwarded-Proto} !=https
+RewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [L,R=301]
+# never serve dot files or folders (.git ...), except the certificate check
+RewriteRule (^|/)\.(?!well-known) - [F]
+</IfModule>
+<FilesMatch "^(config(\.sample)?\.php|db\.php)$">
+  Require all denied
+</FilesMatch>
+<FilesMatch "\.(md|sql|log)$">
+  Require all denied
+</FilesMatch>
+Options -Indexes

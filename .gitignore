@@ -13,3 +13,4 @@ graphify-out/
 Thumbs.db
 .DS_Store
 *.log
+config.php

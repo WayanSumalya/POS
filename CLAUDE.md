@@ -4,7 +4,7 @@ Panduan untuk Claude Code saat bekerja di repositori EPOS. Fitur dan cara pakai 
 
 ## Proyek
 
-EPOS adalah aplikasi POS dan inventaris berbentuk PWA (bisa dipasang dan jalan offline), tanpa framework dan tanpa build step. Data dibagikan antar perangkat lewat Supabase. Remote GitHub: `WayanSumalya/POS`, branch `main`.
+EPOS adalah aplikasi POS dan inventaris berbentuk PWA (bisa dipasang dan jalan offline), tanpa framework dan tanpa build step. Data dibagikan antar perangkat lewat API PHP + MySQL (versi untuk Hostinger; versi Supabase ada di branch `main`). Remote GitHub: `WayanSumalya/POS`, branch `main`.
 
 ## File
 
@@ -15,30 +15,32 @@ EPOS adalah aplikasi POS dan inventaris berbentuk PWA (bisa dipasang dan jalan o
 | `style.css` | Tampilan |
 | `sw.js` | Service worker (cache offline) |
 | `manifest.webmanifest`, `icon.svg` | Metadata PWA |
-| `supabase.js` | Klien Supabase |
-| `supabase/schema.sql` | Skema database (aman dijalankan ulang) |
-| `supabase/rls_roles.sql` | Row-level security berbasis peran. Baca header-nya sebelum menjalankan |
-| `.mcp.json` | Konfigurasi MCP Supabase untuk Claude Code |
+| `api.php` | API: login, kirim dan ambil data, aturan peran kasir |
+| `db.php` | Koneksi dan skema MySQL, pembatas percobaan login |
+| `setup.php` | Membuat tabel dan akun toko, reset kata sandi |
+| `config.sample.php` | Contoh `config.php` (`config.php` tidak di-commit) |
+| `.htaccess` | Paksa HTTPS, tutup file internal |
+| `HOSTINGER.md` | Panduan pasang dan pindah data |
 
 ## Menjalankan
 
-Tidak ada build. Layani folder lewat HTTPS (atau `localhost`), karena API kripto, kamera, dan Bluetooth mensyaratkannya:
+Tidak ada build. Perlu PHP 8.1+ dan MySQL/MariaDB. Salin `config.sample.php` ke `config.php`, isi, lalu:
 
-```powershell
-npx serve D:/EPOS
+```bash
+php -S localhost:8000
 ```
 
-Deploy: unggah ulang file yang berubah ke host (GitHub Pages). Aplikasi perlu ditutup dan dibuka dua kali agar versi baru termuat.
+Buka `setup.php` untuk membuat akun toko. Deploy: lihat `HOSTINGER.md`.
 
 ## Aturan penting
 
-- `SB_URL` dan `SB_KEY` di bagian sinkronisasi `app.js` adalah URL proyek dan kunci **publishable** (memang publik). Jangan pernah menaruh kunci `service_role` di repo ini.
-- Peran admin/kasir ditegakkan di dalam aplikasi; penegakan di sisi server hanya aktif jika `rls_roles.sql` sudah dijalankan. Menurut README, belum diuji di proyek live.
+- Jangan pernah commit `config.php` (kredensial database).
+- Peran admin/kasir ditegakkan di aplikasi **dan** di `api.php` (`cashierRule`, filter `creds` di `pull`).
 - Stok disimpan sebagai pergerakan +/- (bukan angka tunggal), supaya dua perangkat yang bertransaksi bersamaan tidak saling menimpa. Pertahankan pola ini.
-- Catatan sinkronisasi ada di bagian "SHOP SYNC" `app.js`: tabel punya dua kolom kunci dan satu kolom JSON. Pindah backend berarti menulis ulang fungsi kirim/ambil/live di bagian itu.
-- Setelah mengubah `app.js`, `style.css`, atau `index.html`, naikkan nama cache di `sw.js` (konstanta `C`, saat ini `'epos-v21'`) agar perangkat yang sudah memasang aplikasi mengambil versi baru. `sw.js` tidak men-cache permintaan lintas-origin (API Supabase/Google).
-- Jangan menyimpan password atau PIN apa pun di kode. Hash PBKDF2 disimpan di baris `creds` di database.
+- Catatan sinkronisasi ada di bagian "SHOP SYNC" `app.js`: tabel `docs` punya dua kolom kunci dan satu kolom JSON. `rev` adalah kursor sinkronisasi; `push` mengunci baris `counter` agar urutan `rev` sama dengan urutan commit. Semua panggilan API memakai POST supaya tidak di-cache service worker.
+- Setelah mengubah `app.js`, `style.css`, atau `index.html`, naikkan nama cache di `sw.js` (konstanta `C`, saat ini `'epos-v26'`) agar perangkat yang sudah memasang aplikasi mengambil versi baru. `sw.js` tidak men-cache permintaan lintas-origin maupun file `.php`.
+- Jangan menyimpan password atau PIN apa pun di kode. Hash PBKDF2 disimpan di baris `creds` di database. Kata sandi akun toko disimpan dengan `password_hash`.
 
 ## Git
 
-`.gitignore` sudah ada dan mengecualikan folder `.claude/`, jadi `launch.json` dan `settings.local.json` tidak ikut ke GitHub. `.mcp.json` ikut ter-commit; pastikan isinya tidak memuat token.
+`.gitignore` sudah ada dan mengecualikan folder `.claude/`, jadi `launch.json` dan `settings.local.json` tidak ikut ke GitHub. `config.php` juga dikecualikan.

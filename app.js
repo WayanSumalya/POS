@@ -2,7 +2,7 @@
 /* ====================================================================
    EPOS v2 — POS + inventory, roles (admin / cashier), shared shop database
    Security model:
-   - Records are stored as plain JSON on the device and in the shop's Supabase project.
+   - Records are stored as plain JSON on the device and in the shop's MySQL database (api.php).
      They are NOT encrypted: protection is the shop account login + row-level security,
      plus the device's own screen lock.
    - Each user's password / PIN is stretched with PBKDF2 (310k rounds) and only gates the app screen.
@@ -221,7 +221,7 @@ async function createVault() {
   logEv('setup', 'Vault created'); lastUser = me.id; enterApp();
 }
 function showLogin() {
-  if (syncSt && sb && syncSt.dirty.length) syncFlush(); // send what is left when locking
+  if (syncSt && syncSt.dirty.length) syncFlush(); // send what is left when locking
   closeScanner(); me = null; db = null; cnt = null; POD = null; dek = null; dekRaw = null; closeModal(); L = { sel: null, pin: '', busy: false, err: '' };
   $('.app').classList.add('locked'); renderLogin();
 }
@@ -277,7 +277,7 @@ function lock() { cart = cart.slice(); showLogin(); }
 function enterApp() {
   $('.app').classList.remove('locked'); L = { sel: null, pin: '', busy: false, err: '' };
   view = isAdmin() ? 'dash' : 'sell'; q = ''; cat = 'All'; bump(); render();
-  sbStart(); // live sync with the shop database
+  syncStart(); // sync with the shop database
   if (navigator.onLine && Date.now() - (+localStorage.getItem('epos.vcheck') || 0) > 6 * 3600e3) setTimeout(() => checkUpdate(true), 4000); // quiet check every 6 h
 }
 let idleT;
@@ -307,7 +307,7 @@ function render() {
 }
 
 /* ---------- app version + update check ---------- */
-const APP_VERSION = '2026.11.18-21';
+const APP_VERSION = '2026.12.26-1';
 const aboutGroup = () => G('Tentang', `<div class="frow"><span>Versi</span><span style="margin-left:auto;color:var(--l2)" id="verTxt">${APP_VERSION}</span></div>` + BTN('checkUpdate', 'Cek pembaruan'));
 async function latestVersion() {
   const t = await (await fetch('app.js?v=' + Date.now(), { cache: 'no-store' })).text(), v = (t.match(/APP_VERSION = '([^']+)'/) || [])[1];
@@ -324,7 +324,7 @@ async function checkUpdate(silent) {
   } catch (e) { if (!silent) toast('Tidak dapat memeriksa pembaruan (sedang offline?)', true); }
 }
 async function applyUpdate() { // refresh the cached app files (data lives in IndexedDB and is untouched)
-  if (syncSt && sb && syncSt.dirty.length) { try { await syncFlush(); } catch (e) {} }
+  if (syncSt && syncSt.dirty.length) { try { await syncFlush(); } catch (e) {} }
   try { for (const r of await navigator.serviceWorker.getRegistrations()) await r.unregister(); for (const k of await caches.keys()) await caches.delete(k); } catch (e) {}
   location.reload();
 }
@@ -1264,13 +1264,13 @@ async function importBackup(file) {
    EVENTS
    ==================================================================== */
 /* ====================================================================
-   SHOP SYNC — one shared Supabase database; every signed-in device sees changes live.
+   SHOP SYNC — one shared MySQL database behind api.php; every signed-in device picks up changes.
    - Each record is a row (store, id, data, upd). The newest change (upd) wins; stock is a sum of +/- moves.
    - Works offline: changes wait in a queue (syncSt.dirty) and are sent when the connection returns.
-   - To move to another host later, only this section (push / pull / subscribe) has to be re-implemented.
+   - There is no push channel on shared hosting: devices ask for changes every few seconds (syncSt.rev is the cursor).
    ==================================================================== */
-const SB_URL = 'https://esalhunqautagwexipio.supabase.co', SB_KEY = 'sb_publishable_1t6oKD7iIZTEh3TVJQf0gg_ghntkSf_'; // public by design (protected by the shop login + row-level security)
-let syncSt = null, sb = null, sbChan = null, sbLive = false, syncBusy = false, pullBusy = false, syncT = null, syncSaveT = null, rtT = null, rrT = null, pendingRT = [];
+const API_URL = 'api.php', POLL_MS = 5000; // same folder as the app, so each subdomain has its own database
+let syncSt = null, live = false, syncBusy = false, pullBusy = false, syncT = null, syncSaveT = null, rrT = null;
 const rep = (k, v) => v instanceof Uint8Array ? { $b: toB(v) } : v;
 const rev = (k, v) => v && v.$b !== undefined ? fromB(v.$b) : v;
 const jclean = o => JSON.parse(JSON.stringify(o, rep));
@@ -1284,15 +1284,20 @@ async function markAllDirty() {
   syncSt.dirty = [...have]; saveSync(); scheduleSync();
 }
 function scheduleSync() { clearTimeout(syncT); syncT = setTimeout(() => syncFlush(), 1200); }
-// Opened from a password-reset email? The link carries #access_token=…&type=recovery (or #error=… when expired). Read it before the client strips it.
-const AUTH_URL = (() => { const h = location.hash + '&' + location.search.slice(1); const g = k => { const m = h.match(new RegExp('[#&?]' + k + '=([^&]*)')); return m ? decodeURIComponent(m[1].replace(/\+/g, ' ')) : ''; }; return { recovery: g('type') === 'recovery', err: g('error_description') || g('error') }; })();
-function sbClient() {
-  if (sb) return sb; if (!window.supabase) return null;
-  sb = supabase.createClient(SB_URL, SB_KEY, { auth: { persistSession: true, autoRefreshToken: true, storageKey: 'epos.auth' } });
-  sb.auth.onAuthStateChange(ev => { if (ev === 'PASSWORD_RECOVERY') setTimeout(showNewPassword, 0); });
-  return sb;
+/* ---------- shop account + API calls ---------- */
+function shopAuth() { try { return JSON.parse(localStorage.getItem('epos.auth')) || null; } catch (e) { return null; } }
+function setShopAuth(a) { try { a ? localStorage.setItem('epos.auth', JSON.stringify(a)) : localStorage.removeItem('epos.auth'); } catch (e) {} }
+async function api(action, body = {}) {
+  const a = shopAuth(), headers = { 'Content-Type': 'application/json' }; if (a) headers['X-Epos-Token'] = a.token;
+  let res, data;
+  try { res = await fetch(API_URL, { method: 'POST', headers, body: JSON.stringify({ action, ...body }), cache: 'no-store', signal: AbortSignal.timeout(30000) }); data = await res.json(); }
+  catch (e) { throw new Error('Tidak dapat menghubungi server toko'); }
+  if (!res.ok || !data) {
+    if (res.status === 401 && action !== 'login') setShopAuth(null); // revoked or expired: ask again at next start
+    throw new Error((data && data.error) || 'Kesalahan server');
+  }
+  return data;
 }
-async function shopSession() { try { const c = sbClient(); if (!c) return null; const { data } = await c.auth.getSession(); return data && data.session; } catch (e) { return null; } }
 
 /* ---------- local row <-> shared row ---------- */
 async function toRemote(key) {
@@ -1374,116 +1379,86 @@ function queueRender() { // never redraw while someone is typing
   }, 250);
 }
 
-/* ---------- send / fetch / live ---------- */
+/* ---------- send / fetch / poll ---------- */
 async function syncPush() {
   while (syncSt.dirty.length) {
     const keys = syncSt.dirty.splice(0, 40);
     try {
-      const rows = []; for (const k of keys) { const r = await toRemote(k); if (r) rows.push(r); }
-      if (rows.length) { const { error } = await sb.from('docs').upsert(rows, { onConflict: 'store,id' }); if (error) throw new Error(error.message); }
+      const rows = []; for (const k of keys) { const r = await toRemote(k); if (r) rows.push({ ...r, data: r.data == null ? null : JSON.stringify(r.data) }); }
+      if (rows.length) await api('push', { rows });
     } catch (e) { keys.forEach(k => { if (!syncSt.dirty.includes(k)) syncSt.dirty.push(k); }); throw e; }
     saveSync();
   }
 }
 async function syncPull() {
-  if (pullBusy || !sb) return 0; pullBusy = true; let n = 0;
+  if (pullBusy) return 0; pullBusy = true; let n = 0;
   try {
     for (;;) {
-      let q = sb.from('docs').select('store,id,data,upd,del,srv').order('srv', { ascending: true }).limit(500);
-      if (syncSt.srv) q = q.gt('srv', syncSt.srv);
-      const { data, error } = await q; if (error) throw new Error(error.message);
-      if (!data.length) break;
-      n += await applyRemote(data); syncSt.srv = data[data.length - 1].srv; saveSync();
-      if (data.length < 500) break;
+      const r = await api('pull', { since: syncSt.rev || 0 });
+      if (r.rows.length) n += await applyRemote(r.rows.map(x => ({ ...x, data: x.data == null ? null : JSON.parse(x.data) })));
+      if (r.rev !== (syncSt.rev || 0)) { syncSt.rev = r.rev; saveSync(); }
+      if (!r.more) break;
     }
     syncSt.lastPull = Date.now();
   } finally { pullBusy = false; }
   return n;
 }
 async function syncFlush(o = {}) {
-  if (syncBusy || !sb || !syncSt) return false;
-  if (!navigator.onLine) { uiSync(); return false; }
-  if (!(await shopSession())) { syncSt.err = 'Masuk toko telah berakhir — sambungkan kembali perangkat ini'; uiSync(); return false; }
+  if (syncBusy || !syncSt) return false;
+  if (!navigator.onLine) { live = false; uiSync(); return false; }
+  if (!shopAuth()) { live = false; syncSt.err = 'Masuk toko telah berakhir — sambungkan kembali perangkat ini'; uiSync(); return false; }
   syncBusy = true; syncSt.err = ''; uiSync();
-  try { await syncPush(); if (o.pull || !sbLive) await syncPull(); syncSt.last = Date.now(); }
-  catch (e) { syncSt.err = e.message || 'Sinkronisasi gagal'; if (o.manual) toast('Sinkronisasi gagal: ' + syncSt.err, true); }
+  try { await syncPush(); await syncPull(); syncSt.last = Date.now(); live = true; }
+  catch (e) { live = false; syncSt.err = e.message || 'Sinkronisasi gagal'; if (o.manual) toast('Sinkronisasi gagal: ' + syncSt.err, true); }
   finally { syncBusy = false; saveSync(); uiSync(); if (!syncSt.err && syncSt.dirty.length) scheduleSync(); }
   return !syncSt.err;
 }
-function sbSubscribe() {
-  if (sbChan || !sb) return;
-  sbChan = sb.channel('epos-docs').on('postgres_changes', { event: '*', schema: 'public', table: 'docs' }, p => {
-    const r = p.new; if (!r || !r.store) return;
-    if (r.data === undefined && !r.del) { syncPull().catch(() => {}); return; } // very large record: fetch it normally
-    pendingRT.push(r); clearTimeout(rtT); rtT = setTimeout(() => applyRemote(pendingRT.splice(0)).catch(() => {}), 150);
-  }).subscribe(st => { sbLive = st === 'SUBSCRIBED'; if (sbLive) syncPull().catch(() => {}); uiSync(); });
+async function syncPoll() { // quiet check for other devices' changes; anything waiting to be sent goes through syncFlush
+  if (!syncSt || !me || document.hidden || !navigator.onLine || !shopAuth() || syncBusy || pullBusy) return;
+  if (syncSt.dirty.length) return syncFlush();
+  try { await syncPull(); syncSt.last = Date.now(); syncSt.err = ''; live = true; } catch (e) { live = false; syncSt.err = e.message; }
+  uiSync();
 }
-async function sbStart() { // called after someone signs in to the app
-  if (!sbClient() || !syncSt || !(await shopSession())) return;
+async function syncStart() { // called after someone signs in to the app
+  if (!syncSt || !shopAuth()) return;
   if (isAdmin() && !syncSt.credsSplit2) { // one time: move verifiers out of the shared 'meta' row into 'creds' rows and overwrite the old shared copy
     syncSt.credsSplit = syncSt.credsSplit2 = true; meta.users.forEach(u => { u.credUpd = u.credUpd || 1; markDirty('creds/' + u.id); }); await saveMeta(); // credsSplit2: re-send the login rows once more (the first attempt never reached the server)
   }
-  if (!syncSt.seeded) { syncSt.seeded = true; if (!syncSt.srv) await markAllDirty(); } // first device on an empty shop database uploads what it has; a device that just downloaded the shop data does not
-  sbSubscribe(); syncFlush({ pull: true });
+  if (!syncSt.seeded) { syncSt.seeded = true; if (!syncSt.rev) await markAllDirty(); } // first device on an empty shop database uploads what it has; a device that just downloaded the shop data does not
+  syncFlush();
 }
 
 /* ---------- connecting a device to the shop ---------- */
 function showShopLogin(msg) {
   $('.app').classList.add('locked'); me = null; db = null; dek = null;
-  $('#main').innerHTML = `<div class="login"><div class="logo">${ICON.logo}</div><h1>Hubungkan ke toko Anda</h1><p>Masuk dengan akun toko sekali di perangkat ini.<br>Setelah itu setiap perangkat tetap tersinkron secara langsung.</p>
+  $('#main').innerHTML = `<div class="login"><div class="logo">${ICON.logo}</div><h1>Hubungkan ke toko Anda</h1><p>Masuk dengan akun toko sekali di perangkat ini.<br>Setelah itu setiap perangkat tetap tersinkron otomatis.</p>
     <div class="loginform"><label class="fld">Email toko<input id="shEmail" type="email" autocomplete="username" value="${esc(localStorage.getItem('epos.shopEmail') || '')}"></label>
       <label class="fld">Kata sandi toko<input id="shPw" type="password" autocomplete="current-password"></label>
       <div class="err" id="shErr">${esc(msg || '')}</div><button class="btn pri big" data-act="shopIn">Hubungkan</button>
       <button class="back" data-act="shopForgot" style="margin-top:12px">Lupa kata sandi toko?</button></div></div>`;
 }
-async function shopForgot() {
-  const email = ($('#shEmail').value || '').trim(), err = $('#shErr');
-  if (!email) { err.textContent = 'Masukkan email toko dulu, lalu ketuk “Lupa kata sandi toko?”'; return; }
-  if (!navigator.onLine) { err.textContent = 'Tidak ada koneksi internet'; return; }
-  if (!sbClient()) { err.textContent = 'Pustaka sinkronisasi hilang — muat ulang aplikasi'; return; }
-  err.textContent = 'Mengirim…';
-  const { error } = await sb.auth.resetPasswordForEmail(email, { redirectTo: location.origin + location.pathname });
-  err.textContent = error ? error.message : 'Tautan reset terkirim. Buka email di perangkat ini dan ketuk tautannya.';
+function shopForgot() {
+  $('#shErr').textContent = 'Pemilik toko dapat membuat kata sandi baru di halaman setup.php pada alamat toko ini.';
 }
 async function shopIn() {
   const email = ($('#shEmail').value || '').trim(), password = $('#shPw').value, err = $('#shErr'); if (!email || !password) { err.textContent = 'Masukkan email dan kata sandi toko'; return; }
-  if (!sbClient()) { err.textContent = 'Pustaka sinkronisasi hilang — muat ulang aplikasi'; return; }
   err.textContent = 'Menghubungkan…';
-  const { error } = await sb.auth.signInWithPassword({ email, password });
-  if (error) { err.textContent = /invalid/i.test(error.message) ? 'Email atau kata sandi salah' : error.message; return; }
+  try { setShopAuth(await api('login', { email, password })); } catch (e) { err.textContent = e.message; return; }
   try { localStorage.setItem('epos.shopEmail', email); localStorage.setItem('epos.shop', '1'); } catch (e) {}
-  err.textContent = 'Memuat data toko…';
+  err.textContent = 'Memuat data toko…'; syncSt.err = '';
   try { const n = await syncPull(); if (n > 0) syncSt.seeded = true; } catch (e) { err.textContent = 'Tidak dapat memuat data: ' + e.message; return; }
-  sbSubscribe(); meta && meta.users && meta.users.length ? showLogin() : showSetup();
-}
-/* ---------- set a new shop password (arrives from the reset email) ---------- */
-function showNewPassword(msg) {
-  $('.app').classList.add('locked'); me = null; db = null; dek = null;
-  $('#main').innerHTML = `<div class="login"><div class="logo">${ICON.logo}</div><h1>Atur kata sandi toko baru</h1><p>Pilih kata sandi untuk akun toko.<br>Gunakan untuk menghubungkan setiap perangkat.</p>
-    <div class="loginform"><label class="fld">Kata sandi baru (8+ karakter)<input id="npPw" type="password" autocomplete="new-password"></label>
-      <label class="fld">Konfirmasi kata sandi<input id="npPw2" type="password" autocomplete="new-password"></label>
-      <div class="err" id="npErr">${esc(msg || '')}</div><button class="btn pri big" data-act="setShopPw">Simpan kata sandi</button></div></div>`;
-}
-async function setShopPw() {
-  const pw = $('#npPw').value, err = $('#npErr');
-  if (pw.length < 8) { err.textContent = 'Kata sandi minimal 8 karakter'; return; }
-  if (pw !== $('#npPw2').value) { err.textContent = 'Kata sandi tidak cocok'; return; }
-  if (!(await shopSession())) { showShopLogin('Tautan reset ini telah berakhir. Minta tautan baru.'); return; }
-  err.textContent = 'Menyimpan…';
-  const { error } = await sb.auth.updateUser({ password: pw });
-  if (error) { err.textContent = error.message; return; }
-  try { history.replaceState(null, '', location.pathname); } catch (e) {}
-  location.replace(location.pathname); // reload: the device is already signed in, continue normally
+  meta && meta.users && meta.users.length ? showLogin() : showSetup();
 }
 async function shopOut() {
   if (!confirm('Putuskan perangkat ini dari toko? Perubahan yang belum terkirim akan dikirim dulu. Anda harus masuk ke toko lagi untuk memakai aplikasi.')) return;
   try { await syncFlush({ manual: true }); } catch (e) {}
-  try { await sb.auth.signOut(); localStorage.removeItem('epos.shop'); } catch (e) {}
+  try { await api('logout'); } catch (e) {}
+  setShopAuth(null); try { localStorage.removeItem('epos.shop'); } catch (e) {}
   location.reload();
 }
 
 /* ---------- status shown in Settings and on the dashboard ---------- */
-const syncState = () => syncSt.err ? ['bad', 'Masalah sinkronisasi'] : !navigator.onLine ? ['', 'Offline — perubahan akan dikirim nanti'] : syncBusy ? ['on', 'Menyinkron…'] : syncSt.dirty.length ? ['on', 'Mengirim perubahan…'] : sbLive ? ['on', 'Live'] : ['', 'Menghubungkan…'];
+const syncState = () => syncSt.err ? ['bad', 'Masalah sinkronisasi'] : !navigator.onLine ? ['', 'Offline — perubahan akan dikirim nanti'] : syncBusy ? ['on', 'Menyinkron…'] : syncSt.dirty.length ? ['on', 'Mengirim perubahan…'] : live ? ['on', 'Tersambung'] : ['', 'Menghubungkan…'];
 function uiSync() { const el = $('#cloudStat'); if (el) el.innerHTML = cloudStatHtml(); }
 function cloudStatHtml() {
   const s = syncSt, [c, t] = syncState();
@@ -1494,10 +1469,10 @@ function cloudBanner() {
   if (!isAdmin() || !syncSt || !syncSt.err) return '<span id="cloudBanner"></span>';
   return `<button id="cloudBanner" class="card" data-act="nav" data-v="settings" style="width:100%;text-align:left;margin-bottom:12px;display:flex;gap:10px;align-items:center;border:1px solid var(--red)">${ICON.lock}<span style="flex:1"><b>Sinkronisasi toko</b><br><small style="color:var(--l2)">${esc(syncSt.err)}</small></span><span style="color:var(--tint);font-weight:600">Perbaiki ›</span></button>`;
 }
-document.addEventListener('visibilitychange', () => { if (syncSt && sb && me && !document.hidden) syncFlush({ pull: true }); });
-addEventListener('online', () => { if (syncSt && sb && me) syncFlush({ pull: true }); uiSync(); });
-addEventListener('offline', uiSync);
-setInterval(() => { if (syncSt && sb && me && !sbLive) syncFlush({ pull: true }); }, 30000); // safety net if the live connection drops
+document.addEventListener('visibilitychange', () => { if (syncSt && me && !document.hidden) syncFlush(); });
+addEventListener('online', () => { if (syncSt && me) syncFlush(); uiSync(); });
+addEventListener('offline', () => { live = false; uiSync(); });
+setInterval(syncPoll, POLL_MS);
 
 const ADMIN_ONLY = new Set(['dp', 'repPrint', 'repCsv', 'repCsv2', 'pickImg', 'pickImgCam', 'rmImg', 'sf', 'sadj', 'edit', 'newProd', 'saveProd', 'delProd', 'void', 'export', 'csv', 'import', 'reset', 'userNew', 'userEdit', 'saveUser', 'removeUser', 'urole', 'log', 'shopOut', 'syncNow']);
 const ADMIN_RE = /^(scan(Sku|Inv|Count|Po|Rcv)|po[A-Z]|sup|cnt|rc|grn|newPo|newCount|startCount|itab|openPo|pickLogo|rmLogo|custEdit|custAdj|custDel|custCsv)/;
@@ -1541,7 +1516,7 @@ const A = {
   lock: () => lock(),
   checkUpdate: () => checkUpdate(false), applyUpdate: () => applyUpdate(),
   /* shop sync */
-  shopIn: () => shopIn(), shopForgot: () => shopForgot(), setShopPw: () => setShopPw(),
+  shopIn: () => shopIn(), shopForgot: () => shopForgot(),
   syncNow: () => { toast('Menyinkron…'); syncFlush({ manual: true, pull: true }).then(ok => { if (ok) toast('Semua data sudah terbaru ✓'); }); },
   shopOut: () => shopOut(),
   /* camera scanner */
@@ -1715,20 +1690,15 @@ document.addEventListener('visibilitychange', () => { if (document.hidden) close
 /* ---------- boot ---------- */
 (async function boot() {
   if (!window.crypto || !crypto.subtle) { $('#main').innerHTML = '<div class="empty">Koneksi aman (HTTPS) diperlukan.<br>Buka aplikasi dari alamat https://-nya.</div>'; return; }
-  try { await IDB.open(); meta = await IDB.get('kv', 'users'); syncSt = (await IDB.get('kv', 'sync')) || { deviceId: uid(), dirty: [], last: 0, err: '', srv: '', seeded: false }; syncSt.err = ''; syncSt.dirty = syncSt.dirty || []; credStore = (await IDB.get('kv', 'creds')) || {}; } catch (e) { $('#main').innerHTML = '<div class="empty">Penyimpanan tidak tersedia.<br>Matikan mode privat/penyamaran.</div>'; return; }
-  sbClient(); const has = () => meta && meta.users && meta.users.length;
-  if (AUTH_URL.recovery) { // reset-email link: let the user choose a new password first
-    if (await shopSession()) return showNewPassword();
-    return showShopLogin('Tautan reset ini tidak valid atau telah berakhir. Minta tautan baru di Supabase.');
-  }
-  if (AUTH_URL.err) { try { history.replaceState(null, '', location.pathname); } catch (e) {} return showShopLogin(AUTH_URL.err); }
-  let signed = !!(await shopSession());
+  try { await IDB.open(); meta = await IDB.get('kv', 'users'); syncSt = (await IDB.get('kv', 'sync')) || { deviceId: uid(), dirty: [], last: 0, err: '', rev: 0, seeded: false }; syncSt.err = ''; syncSt.dirty = syncSt.dirty || []; credStore = (await IDB.get('kv', 'creds')) || {}; } catch (e) { $('#main').innerHTML = '<div class="empty">Penyimpanan tidak tersedia.<br>Matikan mode privat/penyamaran.</div>'; return; }
+  const has = () => meta && meta.users && meta.users.length;
+  let signed = !!shopAuth();
   if (!signed && has() && !navigator.onLine) signed = true;            // offline start of a device that already holds the data
   if (!signed && !has() && localStorage.getItem('epos.shop') && !navigator.onLine) { $('#main').innerHTML = '<div class="empty">Tidak ada internet.<br>Hubungkan sekali untuk memuat data toko.</div>'; return; }
-  if (!signed) showShopLogin(has() ? 'Masuk ke toko sekali untuk mengaktifkan sinkronisasi langsung di perangkat ini.' : '');
+  if (!signed) showShopLogin(has() ? 'Masuk ke toko sekali untuk mengaktifkan sinkronisasi di perangkat ini.' : '');
   else {
     if (!has() && navigator.onLine) { try { await syncPull(); } catch (e) { return showShopLogin('Tidak dapat memuat data toko: ' + e.message); } }
-    sbSubscribe(); has() ? showLogin() : showSetup();
+    has() ? showLogin() : showSetup();
   }
   try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch (e) {}
 })();
