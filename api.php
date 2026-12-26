@@ -3,6 +3,7 @@
 // POST only, so the service worker never caches an answer.
 declare(strict_types=1);
 require __DIR__ . '/db.php';
+ini_set('display_errors', '0');   // a PHP warning must never break the JSON answer
 
 header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-store');
@@ -81,6 +82,8 @@ function push(array $in, string $role): never {
         if (!in_array($store, STORES, true) || !is_string($id) || $id === '' || strlen($id) > 128 || !($data === null || is_string($data))) {
             $pdo->rollBack(); bad('Baris tidak valid');
         }
+        // one unreadable record would stop every device from syncing
+        if ($data !== null) { json_decode($data); if (json_last_error() !== JSON_ERROR_NONE) { $pdo->rollBack(); bad('Baris tidak valid'); } }
         $row = ['store' => $store, 'id' => $id, 'data' => $data, 'upd' => (int) ($r['upd'] ?? 0), 'del' => empty($r['del']) ? 0 : 1];
         $old = q('SELECT data, upd, del FROM docs WHERE store = ? AND id = ?', [$store, $id])->fetch() ?: null;
         if ($role !== 'admin') { $row = cashierRule($row, $old); if (!$row) continue; }

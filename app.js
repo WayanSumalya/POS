@@ -188,6 +188,9 @@ function seedData() {
    ==================================================================== */
 let legacy = null;
 async function showSetup() {
+  if ((shopAuth() || {}).role === 'cashier') { // the server ignores users created by a cashier account
+    setShopAuth(null); return showShopLogin('Toko belum disiapkan. Masuk dulu dengan akun admin.');
+  }
   legacy = await legacyRead(); me = null;
   $('.app').classList.add('locked');
   $('#main').innerHTML = `<div class="login"><div class="logo">${ICON.logo}</div><h1>Selamat datang di EPOS</h1><p>Buat akun administrator.<br>Kata sandi ini mengunci aplikasi di perangkat ini. Data toko disimpan di database toko pribadi Anda.</p>
@@ -307,7 +310,7 @@ function render() {
 }
 
 /* ---------- app version + update check ---------- */
-const APP_VERSION = '2026.12.26-1';
+const APP_VERSION = '2026.12.26-2';
 const aboutGroup = () => G('Tentang', `<div class="frow"><span>Versi</span><span style="margin-left:auto;color:var(--l2)" id="verTxt">${APP_VERSION}</span></div>` + BTN('checkUpdate', 'Cek pembaruan'));
 async function latestVersion() {
   const t = await (await fetch('app.js?v=' + Date.now(), { cache: 'no-store' })).text(), v = (t.match(/APP_VERSION = '([^']+)'/) || [])[1];

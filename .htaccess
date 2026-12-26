@@ -6,11 +6,14 @@ RewriteCond %{HTTP:X-Forwarded-Proto} !=https
 RewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [L,R=301]
 # never serve dot files or folders (.git ...), except the certificate check
 RewriteRule (^|/)\.(?!well-known) - [F]
+RewriteRule (^|/)tests(/|$) - [F]
 </IfModule>
-<FilesMatch "^(config(\.sample)?\.php|db\.php)$">
+# also catches editor copies such as config.php.bak
+<FilesMatch "^(config|db\.php)">
   Require all denied
 </FilesMatch>
-<FilesMatch "\.(md|sql|log)$">
+# documents, backups and archives left in the folder must not be downloadable
+<FilesMatch "\.(md|sql|log|json|zip|bak|gz)$">
   Require all denied
 </FilesMatch>
 Options -Indexes

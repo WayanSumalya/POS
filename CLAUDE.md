@@ -21,6 +21,8 @@ EPOS adalah aplikasi POS dan inventaris berbentuk PWA (bisa dipasang dan jalan o
 | `config.sample.php` | Contoh `config.php` (`config.php` tidak di-commit) |
 | `.htaccess` | Paksa HTTPS, tutup file internal |
 | `HOSTINGER.md` | Panduan pasang dan pindah data |
+| `MAINTENANCE.md` | Hasil audit, batasan, perawatan, cara mengembangkan |
+| `tests/e2e.js` | Uji ujung ke ujung (menghapus database uji; lihat `MAINTENANCE.md`) |
 
 ## Menjalankan
 
@@ -38,7 +40,7 @@ Buka `setup.php` untuk membuat akun toko. Deploy: lihat `HOSTINGER.md`.
 - Peran admin/kasir ditegakkan di aplikasi **dan** di `api.php` (`cashierRule`, filter `creds` di `pull`).
 - Stok disimpan sebagai pergerakan +/- (bukan angka tunggal), supaya dua perangkat yang bertransaksi bersamaan tidak saling menimpa. Pertahankan pola ini.
 - Catatan sinkronisasi ada di bagian "SHOP SYNC" `app.js`: tabel `docs` punya dua kolom kunci dan satu kolom JSON. `rev` adalah kursor sinkronisasi; `push` mengunci baris `counter` agar urutan `rev` sama dengan urutan commit. Semua panggilan API memakai POST supaya tidak di-cache service worker.
-- Setelah mengubah `app.js`, `style.css`, atau `index.html`, naikkan nama cache di `sw.js` (konstanta `C`, saat ini `'epos-v26'`) agar perangkat yang sudah memasang aplikasi mengambil versi baru. `sw.js` tidak men-cache permintaan lintas-origin maupun file `.php`.
+- Setelah mengubah `app.js`, `style.css`, atau `index.html`, naikkan nama cache di `sw.js` (konstanta `C`, saat ini `'epos-v27'`) agar perangkat yang sudah memasang aplikasi mengambil versi baru. `sw.js` tidak men-cache permintaan lintas-origin maupun file `.php`.
 - Jangan menyimpan password atau PIN apa pun di kode. Hash PBKDF2 disimpan di baris `creds` di database. Kata sandi akun toko disimpan dengan `password_hash`.
 
 ## Git
